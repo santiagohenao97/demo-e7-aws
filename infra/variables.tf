@@ -25,6 +25,11 @@ variable "tipo_instancia" {
 variable "acceso_cidr" {
   description = "Desde dónde se entra al balanceador. Tu IP con /32: -var \"acceso_cidr=$(curl -s https://checkip.amazonaws.com)/32\""
   type        = string
+
+  validation {
+    condition     = can(cidrhost(var.acceso_cidr, 0)) && var.acceso_cidr != "0.0.0.0/0"
+    error_message = "Indica un CIDR válido y distinto de 0.0.0.0/0: el servicio no se abre a todo internet."
+  }
 }
 
 variable "acceso_directo" {
