@@ -1,8 +1,8 @@
 """API mínima de reservas de canchas barriales. Solo biblioteca estándar. Datos sintéticos."""
-import json, os, re, sqlite3
+import hmac, json, os, re, sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.5.1"
+VERSION = "1.6.0"
 HORA = re.compile(r"^(0[8-9]|1[0-9]|2[0-1]):00$")  # horas en punto, 08:00 a 21:00
 
 
@@ -21,6 +21,13 @@ def validar(d):
     if not nombre or len(nombre) > 40:
         return None, "nombre es obligatorio (máximo 40 caracteres)"
     return {"cancha": cancha, "hora": hora, "nombre": nombre}, None
+
+
+def autorizado(cabecera, token):
+    """Borrar exige 'Authorization: Bearer <token>'. Sin token configurado, nadie borra."""
+    if not token:
+        return False
+    return hmac.compare_digest(cabecera or "", "Bearer " + token)
 
 
 def db():
@@ -81,6 +88,9 @@ class H(BaseHTTPRequestHandler):
         m = re.match(r"^/reservas/(\d+)$", self.path)
         if not m:
             return self._send(404, {"error": "no existe"})
+        # La red decide DESDE DÓNDE se llega; esto decide QUIÉN puede borrar.
+        if not autorizado(self.headers.get("Authorization"), os.environ.get("TOKEN_ADMIN", "")):
+            return self._send(401, {"error": "borrar requiere el token de administración"})
         con = db()
         con.execute("DELETE FROM reservas WHERE id=?", (int(m.group(1)),))
         con.commit()
@@ -90,4 +100,6 @@ class H(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     puerto = int(os.environ.get("PORT", "8000"))
     print("reservas %s escuchando en :%d" % (VERSION, puerto), flush=True)
+    if not os.environ.get("TOKEN_ADMIN"):
+        print("AVISO: TOKEN_ADMIN vacío: nadie podrá borrar reservas", flush=True)
     ThreadingHTTPServer(("0.0.0.0", puerto), H).serve_forever()

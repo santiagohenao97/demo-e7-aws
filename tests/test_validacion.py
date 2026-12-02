@@ -1,5 +1,5 @@
 import unittest
-from app.main import validar
+from app.main import autorizado, validar
 
 
 class Validacion(unittest.TestCase):
@@ -16,6 +16,20 @@ class Validacion(unittest.TestCase):
 
     def test_nombre_vacio(self):
         self.assertIsNotNone(validar({"cancha": 1, "hora": "10:00", "nombre": " "})[1])
+
+
+class Autorizacion(unittest.TestCase):
+    def test_token_correcto(self):
+        self.assertTrue(autorizado("Bearer secreto", "secreto"))
+
+    def test_sin_cabecera(self):
+        self.assertFalse(autorizado(None, "secreto"))
+
+    def test_token_equivocado(self):
+        self.assertFalse(autorizado("Bearer otro", "secreto"))
+
+    def test_sin_token_configurado_nadie_borra(self):
+        self.assertFalse(autorizado("Bearer ", ""))
 
 
 if __name__ == "__main__":

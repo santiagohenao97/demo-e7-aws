@@ -20,6 +20,7 @@ BUENA=$(cat "$ESTADO/version-verificada" 2>/dev/null || echo "")
 registrar() { echo "$(date -u +%FT%TZ)  $1" >> "$ESTADO/historial.log"; }
 # Al terminar, pase lo que pase: qué quedó corriendo y los últimos movimientos.
 cierre() {
+  rm -f "$ESTADO/secretos.env"
   echo "── Después"
   echo "  versión activa      $(cat "$ESTADO/version-activa" 2>/dev/null || echo ninguna)"
   echo "  contenedor          $(docker inspect -f '{{.Config.Image}}  ({{.State.Status}})' "$NOMBRE" 2>/dev/null || echo ninguno)"
@@ -33,18 +34,39 @@ echo "  versión activa      $ACTIVA"
 echo "  última verificada   ${BUENA:-ninguna}"
 echo "  versión pedida      $VERSION   (comprobación: $MODO)"
 
-# 1) Bajar la imagen. Si no existe, no se toca nada de lo que corre.
-echo "── 1. Bajar $REGISTRO:$VERSION"
+# 1) Preparar: bajar la imagen y leer los secretos. Si algo falla, no se toca nada de lo que corre.
+echo "── 1. Preparar $REGISTRO:$VERSION"
 aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "${REGISTRO%%/*}" >/dev/null \
-  || { echo "  ✘ no pude iniciar sesión en ECR"; exit 2; }
-docker pull -q "$REGISTRO:$VERSION" \
-  || { echo "  ✘ la imagen no existe. NADA cambió: sigue $ACTIVA"; registrar "$VERSION  imagen-inexistente  sigue $ACTIVA"; exit 2; }
+  || { echo "  ✘ no pude iniciar sesión en ECR"; echo "RESULTADO no se desplegó $VERSION: sin acceso a ECR (falla de acceso, no de versión)"; exit 2; }
+docker pull -q "$REGISTRO:$VERSION" >/dev/null \
+  || { echo "  ✘ la imagen no existe. NADA cambió: sigue $ACTIVA"; registrar "$VERSION  imagen-inexistente  sigue $ACTIVA"
+       echo "RESULTADO no se desplegó $VERSION: la imagen no existe"; exit 2; }
+echo "  ✔ imagen"
+
+# Los secretos se escriben en un archivo que solo root puede leer y se borran al terminar.
+SECRETOS_ENV="$ESTADO/secretos.env"
+( umask 077; : > "$SECRETOS_ENV" )
+for par in ${SECRETOS:-}; do
+  var="${par%%=*}"; ruta="${par#*=}"
+  if valor=$(aws ssm get-parameter --region "$REGION" --name "$ruta" --with-decryption \
+               --query Parameter.Value --output text 2>/tmp/secreto.err); then
+    echo "$var=$valor" >> "$SECRETOS_ENV"
+    echo "  ✔ secreto $var ← $ruta"
+  else
+    echo "  ✘ secreto $var ← $ruta"
+    sed 's/^/  │ /' /tmp/secreto.err
+    echo "  NADA cambió: sigue $ACTIVA"
+    registrar "$VERSION  sin-acceso-al-secreto $ruta  sigue $ACTIVA"
+    echo "RESULTADO no se desplegó $VERSION: sin acceso a $ruta (falla de acceso, no de versión)"
+    exit 3
+  fi
+done
 
 arrancar() {  # $1 = versión
   docker rm -f "$NOMBRE" >/dev/null 2>&1
   local datos=(); [ -n "$RUTA_DATOS" ] && datos=(-v "$NOMBRE-datos:$RUTA_DATOS")
   docker run -d --name "$NOMBRE" --restart unless-stopped -p 80:"$PUERTO_CONTENEDOR" \
-    --env-file "$AQUI/contenedor.env" "${datos[@]}" \
+    --env-file "$AQUI/contenedor.env" --env-file "$SECRETOS_ENV" "${datos[@]}" \
     --label "version=$1" "$REGISTRO:$1" >/dev/null
 }
 
@@ -57,7 +79,9 @@ comprobar() {  # $1 = modo. Devuelve 0 si la versión pasa.
   echo "  salud     GET $RUTA_SALUD → $salud  $(curl -s "http://localhost$RUTA_SALUD" | head -c 100)"
   [ "$salud" = "200" ] || return 1
   [ "$1" = "solo-salud" ] && { echo "  (modo solo-salud: no se probó ninguna operación real)"; return 0; }
-  bash "$AQUI/comprobacion.sh" "http://localhost"
+  # La comprobación recibe los mismos secretos que el contenedor (por ejemplo, para borrar).
+  ( while IFS='=' read -r k v; do export "$k=$v"; done < "$SECRETOS_ENV"
+    bash "$AQUI/comprobacion.sh" "http://localhost" )
 }
 
 # 2) Cambiar y comprobar.

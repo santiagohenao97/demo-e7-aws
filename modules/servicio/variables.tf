@@ -25,7 +25,7 @@ variable "tipo_instancia" {
 }
 
 variable "acceso_cidr" {
-  description = "Desde dónde se puede abrir el servicio, por ejemplo tu IP con /32."
+  description = "Desde dónde se puede entrar al balanceador, por ejemplo tu IP con /32."
   type        = string
 
   validation {
@@ -37,4 +37,22 @@ variable "acceso_cidr" {
 variable "ecr_repositorio_arn" {
   description = "Repositorio del que la instancia puede bajar imágenes (y ningún otro)."
   type        = string
+}
+
+variable "ruta_salud" {
+  description = "Ruta que el balanceador consulta para saber si el servidor está vivo."
+  type        = string
+  default     = "/salud"
+}
+
+variable "acceso_directo" {
+  description = "true abre el servidor a acceso_cidr SIN pasar por el balanceador (la regla que sobra)."
+  type        = bool
+  default     = false
+}
+
+variable "permisos_amplios" {
+  description = "true agrega AmazonSSMManagedInstanceCore: la máquina puede leer CUALQUIER parámetro de la cuenta."
+  type        = bool
+  default     = false
 }

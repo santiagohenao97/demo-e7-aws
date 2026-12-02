@@ -40,12 +40,17 @@ data "aws_ecr_repository" "imagenes" {
   name = var.proyecto
 }
 
-module "servidor" {
-  source = "../modules/servidor-docker"
+# Balanceador + servidor + reglas de red + identidad de la máquina.
+module "servicio" {
+  source = "../modules/servicio"
 
   nombre              = var.proyecto
   entorno             = var.entorno
   tipo_instancia      = var.tipo_instancia
   acceso_cidr         = var.acceso_cidr
   ecr_repositorio_arn = data.aws_ecr_repository.imagenes.arn
+
+  # Las dos exposiciones que el Encuentro 7 encuentra y reduce. En false, no existen.
+  acceso_directo   = var.acceso_directo
+  permisos_amplios = var.permisos_amplios
 }

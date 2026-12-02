@@ -1,58 +1,57 @@
-# Plantilla · desplegar, comprobar y revertir en AWS
+# Plantilla · conectividad, acceso y exposición en AWS
 
-Un recorrido completo de punta a punta, listo para copiar a tu proyecto:
+El servicio del Encuentro 6, ahora detrás de un **balanceador**, con un **secreto** fuera del repositorio y con dos exposiciones que sobran para encontrarlas, reducirlas y **probar** que quedaron cerradas:
 
 ```
- tu código ──git tag v1.4.0──► GitHub Actions ──► imagen en ECR ──► servidor EC2 ──► comprobación real
-                                  (publicar)          :v1.4.0         (desplegar)        ├─ pasa  → se queda
-                                                                                         └─ falla → vuelve a la última verificada
- Terraform crea el servidor y guarda su estado en S3, con permisos que dicen quién puede tocarlo.
+                 ┌───────────── red por defecto de AWS (us-east-2) ─────────────┐
+ tu IP ──80──►  balanceador (ALB) ──80──► servidor EC2 ──► contenedor :8000 ──► volumen /data
+                 │      ▲                   │   (sin SSH)                       (reservas: sin red)
+                 │      └ salud: /salud     └──443──► ECR · SSM · Parameter Store
+                 └───────────────────────────────────────────────────────────────┘
+ GitHub Actions ──SSM (sin puerto abierto)──► servidor          tu terminal ──SSM──► sesión en el servidor
 ```
 
-La app de ejemplo es **reservas-canchas** (la misma del curso). Trae tres versiones etiquetadas:
+La app es **reservas-canchas** (la misma del curso). Trae dos versiones nuevas:
 
-| Etiqueta | Qué es | Qué pasa al desplegarla |
+| Etiqueta | Qué es | Qué cambia en el acceso |
 |---|---|---|
-| `v1.4.0` | La versión estable | Pasa la comprobación |
-| `v1.5.0` | Falla controlada: renombró `DB_PATH` a `DATABASE_PATH` | `/salud` responde 200, pero **reservar da 500**. Se revierte sola |
-| `v1.5.1` | La corrección | Acepta los dos nombres. Pasa la comprobación |
+| `v1.5.1` | La versión corregida del Encuentro 6 | **Cualquiera que llegue por la red puede borrar reservas** |
+| `v1.6.0` | Borrar exige `Authorization: Bearer <token>` | El token vive en Parameter Store; sin él → **401** |
 
 ## Qué hay en cada carpeta
 
 ```
-demo-e6-aws/
-├── app/  tests/  Dockerfile    ← TU aplicación. Lo que se convierte en imagen
+demo-e7-aws/
+├── app/  tests/  Dockerfile    ← TU aplicación
 ├── base/                       ← UNA vez por proyecto: bucket del estado, repositorio ECR, rol de GitHub
 │   └── terraform.tfvars        ← EL archivo de configuración del proyecto
-├── infra/                      ← el servidor. Su estado vive en S3
-├── modules/servidor-docker/    ← EC2 + grupo de seguridad + permisos de la máquina
+├── infra/                      ← el servicio. Su estado vive en S3
+├── modules/servicio/           ← un archivo por pregunta:
+│   ├── red.tf                  ←   ¿quién puede hablar con quién?   (grupos de seguridad = la tabla de flujos)
+│   ├── balanceador.tf          ←   ¿por dónde entra el usuario?     (ALB, salud, destino)
+│   ├── identidad.tf            ←   ¿qué puede pedirle la máquina a AWS? (IAM: imágenes, secretos, SSM)
+│   └── servidor.tf             ←   la máquina
 ├── despliegue/                 ← lo que corre DENTRO del servidor en cada despliegue
-│   ├── contenedor.conf         ← puerto, volumen y ruta de salud de TU contenedor
-│   ├── contenedor.env          ← variables de entorno de TU contenedor (sin secretos)
-│   ├── comprobacion.sh         ← TU prueba real: ¿esta versión hace su trabajo?
-│   └── desplegar.sh            ← bajar, arrancar, comprobar, revertir (no se edita)
-├── .github/workflows/
-│   ├── publicar.yml            ← al empujar una etiqueta v*: pruebas → imagen → ECR
-│   └── desplegar.yml           ← a mano: elige versión → servidor → comprobación → reversión
+│   ├── contenedor.conf         ← puerto, volumen, salud y SECRETOS de tu contenedor
+│   ├── contenedor.env          ← variables que NO son secretas
+│   ├── comprobacion.sh         ← tu prueba real (aquí: crea, lista y borra con el token)
+│   └── desplegar.sh            ← preparar (imagen + secretos), arrancar, comprobar, revertir
+├── .github/workflows/          ← publicar.yml y desplegar.yml (los mismos del Encuentro 6)
 └── scripts/revisar-cuenta.sh   ← revisa todo antes de empezar. Solo lee
 ```
-
-Hay **dos capas con distinta vida**: `base/` se crea una vez y se queda (cuesta centavos al mes); `infra/` se crea y se destruye en cada práctica (el servidor cobra por hora).
 
 ---
 
 ## 0. Antes de empezar
 
-Necesitas Terraform 1.11 o más, la CLI de AWS, `gh` (CLI de GitHub) con sesión iniciada y una cuenta de AWS con permisos para EC2, IAM, S3 y ECR.
+Necesitas Terraform 1.11 o más, la CLI de AWS, `gh` con sesión iniciada, el **plugin de Session Manager** (para entrar al servidor sin SSH, paso 10: [instalación](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)) y una cuenta de AWS con permisos para EC2, IAM, S3, ECR, balanceadores y Parameter Store.
 
-**En cada terminal nueva**, elige tu perfil de AWS y comprueba quién eres:
+**En cada terminal nueva**:
 
 ```bash
 export AWS_PROFILE=<tu-perfil>
-aws sts get-caller-identity          # muestra cuenta y usuario. Si falla, nada de lo que sigue funciona
+aws sts get-caller-identity
 ```
-
-Si tu perfil es SSO, la sesión dura pocas horas: `aws sso login --profile <tu-perfil>` **justo antes** de trabajar o de una demostración.
 
 ## 1. Revisar la cuenta (no crea nada)
 
@@ -60,285 +59,291 @@ Si tu perfil es SSO, la sesión dura pocas horas: `aws sso login --profile <tu-p
 bash scripts/revisar-cuenta.sh
 ```
 
-Revisa herramientas, credenciales, red por defecto, que `t3.micro` exista en tu zona, permisos (con un ensayo que no crea nada y con el simulador de IAM) y si ya hay algo encendido. **Si algo sale en rojo, arréglalo antes de seguir.** Esta revisión evita las sorpresas de permisos en plena demostración.
+Además de lo del Encuentro 6, revisa que la red por defecto tenga subredes en **al menos dos zonas** (el balanceador las pide), que exista el secreto, el plugin de sesiones y si quedó algún balanceador encendido.
 
 ## 2. Crear la base (una vez)
 
-Edita `base/terraform.tfvars`. Es el único archivo de configuración del proyecto:
-
-```hcl
-proyecto             = "reservas-canchas"        # nombra bucket, ECR, roles y etiquetas
-region               = "us-east-2"
-repositorio_github   = "tu-usuario/tu-repo"
-sujeto_github        = "repo:tu-usuario@123/tu-repo@456"   # ver abajo
-entorno              = "demostracion"
-crear_proveedor_oidc = true                      # false si tu cuenta ya tiene el de GitHub
-```
-
-Dos valores se consultan con un comando:
-
-```bash
-# ¿Tu cuenta ya tiene el proveedor OIDC de GitHub? (solo puede haber uno por cuenta)
-aws iam list-open-id-connect-providers           # si aparece token.actions.githubusercontent.com → false
-
-# ¿Cómo se presenta tu repositorio ante AWS?
-gh api repos/<tu-usuario>/<tu-repo>/actions/oidc/customization/sub --jq .sub_claim_prefix
-```
-
-El segundo trae los **números de identificación** de tu usuario y tu repositorio. Si alguien borra el repo y crea otro con el mismo nombre, tiene otros números y no entra. Si usas solo el nombre, GitHub firma con los números y AWS rechaza el token con `Not authorized to perform sts:AssumeRoleWithWebIdentity`.
-
-Luego:
+Igual que en el Encuentro 6. Edita `base/terraform.tfvars` (proyecto, región, repositorio, `sujeto_github`, entorno, `crear_proveedor_oidc`) y:
 
 ```bash
 terraform -chdir=base init
-terraform -chdir=base plan        # debe decir: Plan: 11 to add, 0 to change, 0 to destroy
+terraform -chdir=base plan        # Plan: 11 to add
 terraform -chdir=base apply
-terraform -chdir=base output
 ```
 
-**`-chdir=base`** le dice a Terraform en qué carpeta trabajar: `terraform -chdir=base plan` es lo mismo que `cd base && terraform plan && cd ..`. Este repositorio tiene dos carpetas de Terraform con estados distintos (`base/` e `infra/`); con `-chdir` todos los comandos salen desde la raíz y siempre queda claro cuál estás tocando. Va antes del subcomando.
+Esta plantilla usa `proyecto = "reservas-canchas-e7"`: su propio bucket, su repositorio ECR y su rol, separados de los del Encuentro 6.
 
-### Qué hace `init`
-
-`init` prepara la carpeta antes de cualquier otro comando. Mira lo que deja en `base/.terraform/` y en `infra/.terraform/`:
-
-```
-.terraform/
-├── providers/registry.terraform.io/hashicorp/aws/6.x.x/…/terraform-provider-aws   ← un programa
-├── modules/modules.json       ← dónde está cada módulo que usa la carpeta (solo en infra/)
-└── terraform.tfstate          ← en infra/: la DIRECCIÓN del estado en S3. No es el estado
-```
-
-- **Descarga los proveedores.** Terraform no sabe hablar con AWS; el **proveedor** sí. Es un programa aparte que traduce cada bloque `resource "aws_instance"` en llamadas a la API de AWS (`RunInstances`, `CreateSecurityGroup`…). Cambiar de nube es cambiar de proveedor: el ciclo `init → plan → apply` es el mismo.
-- **Ubica los módulos.** `module "servidor" { source = "../modules/servidor-docker" }` queda anotado en `modules.json`. Si el módulo viniera de internet, aquí se descargaría.
-- **Fija versiones en `.terraform.lock.hcl`.** Ese archivo **sí** va al repositorio: garantiza que todos usen la misma versión del proveedor.
-- **Conecta el estado.** En `infra/`, `init` configura el backend S3 (paso 3).
-
-`.terraform/` no se sube al repositorio: se regenera con `init`.
-
-### Qué crea la base
-
-| Recurso | Para qué | Decisión de seguridad |
-|---|---|---|
-| Bucket S3 `<proyecto>-tfstate-<cuenta>` | Guarda el estado de `infra/` | Versionado, cifrado, privado y con **política de acceso** (abajo) |
-| Repositorio ECR `<proyecto>` | Guarda las imágenes | **Etiquetas inmutables**: `v1.4.0` siempre es la misma imagen |
-| Rol `<proyecto>-github-despliegue` | Lo asume GitHub Actions | Sin claves: OIDC, credenciales de 1 hora, solo desde tu repo y tu entorno |
-
-El estado de `base/` es **local** (`base/terraform.tfstate`): no puede guardarse en un bucket que todavía no existe. No lo borres ni lo subas al repositorio.
-
-## 3. El estado en S3 y quién puede tocarlo
-
-Genera los dos archivos que conectan `infra/` con la base (no se copian a mano):
+## 3. Conectar `infra/` con la base
 
 ```bash
-terraform -chdir=base output -raw backend_hcl > infra/backend.hcl        # dónde vive el estado
-terraform -chdir=base output -raw base_tfvars > infra/base.auto.tfvars   # proyecto, región, entorno
+terraform -chdir=base output -raw backend_hcl > infra/backend.hcl
+terraform -chdir=base output -raw base_tfvars > infra/base.auto.tfvars
 terraform -chdir=infra init -backend-config=backend.hcl
 ```
 
-`init` debe decir `Successfully configured the backend "s3"!`. Desde ahora el estado de `infra/` vive en `s3://<bucket>/infra/terraform.tfstate` y no en tu equipo.
-
-**Antes de editar o mover este estado, lee su política** en `base/main.tf` (bloque `data "aws_iam_policy_document" "estado"`). Ahí está escrito quién puede tocarlo:
-
-| Regla | Efecto |
-|---|---|
-| `SoloConexionCifrada` | Niega cualquier acceso sin TLS |
-| `SoloAdministradoresDelEstado` | Niega **todo** a quien no esté en la lista, aunque sea administrador de la cuenta. La lista: quien creó la base, la cuenta raíz y lo que agregues en `administradores_estado` |
-| Versionado | Cada `apply` deja una versión del archivo: se puede revisar qué cambió y recuperar la anterior |
-| Bloqueo (`use_lockfile`) | Mientras alguien hace `plan` o `apply` existe `terraform.tfstate.tflock` y nadie más puede escribir |
-
-#### Cómo leer la política
-
-Cada `statement` es una regla con estas partes:
-
-```hcl
-statement {
-  sid       = "SoloConexionCifrada"      # nombre de la regla. Solo sirve para leerla
-  effect    = "Deny"                     # Allow (permite) o Deny (niega)
-  actions   = ["s3:*"]                   # qué operaciones (aquí: todas las de S3)
-  resources = [bucket, "bucket/*"]       # sobre qué: el bucket y cada archivo dentro
-  principals {                           # a quién (aquí: a cualquiera)
-    type        = "*"
-    identifiers = ["*"]
-  }
-  condition {                            # cuándo aplica la regla
-    test     = "Bool"                    # el operador: Bool, StringEquals, ArnNotLike…
-    variable = "aws:SecureTransport"     # un dato que AWS calcula en cada petición
-    values   = ["false"]                 # el valor contra el que se compara
-  }
-}
-```
-
-Se lee: *"niega cualquier operación sobre el bucket a cualquiera, **cuando** la conexión no es HTTPS"*. La segunda regla cambia la condición por `ArnNotLike` sobre `aws:PrincipalArn` (el ARN de quien pide): *"niega todo a quien **no** esté en la lista"*.
-
-Por qué la lista se escribe con `Deny` y no con `Allow`: AWS niega todo por defecto, un `Allow` deja pasar y **un `Deny` gana siempre**. Un administrador ya tiene un `Allow` a todo en su propio usuario; dentro de la misma cuenta eso basta para leer el bucket. Una política que solo dijera "permito a estas personas" no dejaría afuera a nadie. Solo un `Deny` lo hace.
-
-El rol de GitHub Actions **no** está en la lista: el flujo despliega versiones, no cambia infraestructura. Compruébalo:
-
-```bash
-terraform -chdir=base output administradores_estado
-aws s3api list-object-versions --bucket <bucket> --prefix infra/ \
-  --query 'Versions[].[LastModified,Size,IsLatest]' --output table
-```
+El estado de `infra/` vive en S3, con la política que se explicó en el Encuentro 6 (`base/main.tf`).
 
 ## 4. Conectar GitHub (una vez)
 
-Los flujos no tienen ningún dato de tu cuenta escrito en el código: lo leen de variables del repositorio.
-
 ```bash
 REPO=<tu-usuario>/<tu-repo>
-gh api -X PUT repos/$REPO/environments/demostracion          # el rol solo confía en este entorno
+gh api -X PUT repos/$REPO/environments/demostracion
 gh variable set AWS_ROLE_ARN    --repo $REPO --body "$(terraform -chdir=base output -raw rol_github)"
 gh variable set ECR_REPOSITORIO --repo $REPO --body "$(terraform -chdir=base output -raw ecr_repositorio)"
 gh variable set AWS_REGION      --repo $REPO --body us-east-2
-gh variable set PROYECTO        --repo $REPO --body reservas-canchas
+gh variable set PROYECTO        --repo $REPO --body reservas-canchas-e7
 gh variable set ENTORNO         --repo $REPO --body demostracion
-gh variable list --repo $REPO
 ```
 
-## 5. Crear el servidor
+## 5. Guardar el secreto (una vez)
+
+El token para borrar reservas **no** va en el repositorio, ni en `contenedor.env`, ni en GitHub, ni en Terraform. Va en Parameter Store, cifrado:
 
 ```bash
-terraform -chdir=infra plan  -var "acceso_cidr=$(curl -s https://checkip.amazonaws.com)/32"
-terraform -chdir=infra apply -var "acceso_cidr=$(curl -s https://checkip.amazonaws.com)/32"
-terraform -chdir=infra output                                   # url e id_instancia
+aws ssm put-parameter --region us-east-2 --type SecureString \
+  --name /reservas-canchas-e7/demostracion/token-admin \
+  --value "$(openssl rand -hex 16)"
 ```
 
-El plan debe decir `6 to add, 0 to change, 0 to destroy` y mostrar `Acquiring state lock` / `Releasing state lock`: es el bloqueo en S3. Crea una instancia `t3.micro`, su grupo de seguridad (puerto 80 **solo para tu IP**, sin SSH) y su rol: hablar con SSM y **bajar** imágenes de **tu** repositorio ECR, nada más. La máquina arranca solo con Docker: **ninguna versión de la app**. Esa llega con el primer despliegue.
+Para la prueba de "secreto ajeno" del paso 10, crea otro igual con `produccion` en vez de `demostracion`. La máquina **no** debe poder leerlo.
 
-## 6. Publicar una versión
+La ruta sigue la forma `/<proyecto>/<entorno>/<nombre>`. La máquina solo puede leer `/<proyecto>/<entorno>/*` (`modules/servicio/identidad.tf`) y el despliegue lo lee en el servidor (`SECRETOS` en `contenedor.conf`). El valor nunca pasa por GitHub.
 
-Las etiquetas `v1.4.0`, `v1.5.0` y `v1.5.1` **ya vienen en el repositorio**: no las crees de nuevo (`git tag v1.4.0` respondería `fatal: tag 'v1.4.0' already exists`). Lo que falta es que el flujo `publicar` corra para esa versión. Revisa si ya hay una ejecución:
+Por qué no con Terraform: lo que Terraform crea queda escrito en el estado. Un secreto creado con Terraform quedaría en texto plano dentro de `infra/terraform.tfstate`.
+
+## 6. Crear el servicio, con las dos exposiciones que sobran
 
 ```bash
-gh run list --workflow=publicar.yml --limit 5
+terraform -chdir=infra apply -var "acceso_cidr=$(curl -s https://checkip.amazonaws.com)/32" \
+  -var acceso_directo=true -var permisos_amplios=true
+terraform -chdir=infra output
 ```
 
-Si no hay ninguna ejecución verde de `v1.4.0`, lánzala a mano:
+`Plan: 18 to add`. Tarda unos **3 minutos**: el balanceador solo se lleva casi tres. Las dos variables en `true` encienden, a propósito, lo que en el paso 9 vas a encontrar y reducir:
 
-```bash
-gh workflow run publicar.yml -f version=v1.4.0
-```
-
-Y síguela:
-
-```bash
-gh run watch
-```
-
-**Lo que dispara el flujo es empujar una etiqueta, no cada commit** (`on: push: tags: ["v*"]` en `publicar.yml`). No todo commit es una versión; la etiqueta es la decisión explícita de publicar y le da nombre a la imagen. Para una versión **nueva** (por ejemplo `v1.5.2`, después de hacer commit de tus cambios) el camino es crear y empujar la etiqueta:
-
-```bash
-git tag v1.5.2
-```
-
-```bash
-git push origin v1.5.2
-```
-
-Nunca muevas ni borres una etiqueta ya publicada: quien la haya bajado o desplegado se quedaría con otra versión bajo el mismo nombre.
-
-El flujo `publicar` corre las pruebas unitarias, construye la imagen y la sube a ECR con la etiqueta `v1.4.0`. Si esa etiqueta ya existe, no la vuelve a construir: las etiquetas son inmutables. El resumen de la ejecución deja el commit, la imagen y su huella (digest).
-
-## 7. Desplegar, comprobar y revertir
-
-```bash
-gh workflow run desplegar.yml -f version=v1.4.0
-gh run watch
-```
-
-El flujo busca el servidor por sus etiquetas, espera a que SSM lo vea y le envía la carpeta `despliegue/`. En el servidor, `desplegar.sh`:
-
-```
-── Antes          versión activa, última verificada, versión pedida
-── 1. Bajar       si la imagen no existe, NO toca nada de lo que corre
-── 2. Arrancar    y comprobar: /salud y luego comprobacion.sh (una reserva real)
-── 3. Si falla    muestra los registros del contenedor
-── 4. Revertir    a la ÚLTIMA VERSIÓN VERIFICADA y la comprueba de nuevo
-── Después        versión activa, contenedor y los últimos 5 movimientos del historial
-```
-
-Pregúntale al servicio qué versión corre:
-
-```bash
-curl http://<ip>/salud
-```
-
-### El ensayo del Encuentro 6
-
-| # | Comando | Qué deberías ver |
+| Variable | Qué abre | Por qué sobra |
 |---|---|---|
-| 1 | `-f version=v1.4.0` | `desplegada v1.4.0 (verificada con una operación real)` |
-| 2 | `curl -X POST http://<ip>/reservas -H 'Content-Type: application/json' -d '{"cancha":1,"hora":"10:00","nombre":"Camila"}'` | Un dato "de un usuario" |
-| 3 | `-f version=v1.5.0` | Salud 200, reserva **500**, `KeyError('DATABASE_PATH')`, `revertida a v1.4.0`. El flujo queda en rojo |
-| 4 | `curl http://<ip>/reservas` | Camila sigue ahí: el volumen sobrevivió |
-| 5 | `-f version=v1.5.0 -f comprobacion=solo-salud` | `desplegada v1.5.0 (solo salud…)`. El flujo queda en **verde**… y reservar da 500 |
-| 6 | `-f version=v1.4.0` | Recuperación a mano: volver es desplegar la etiqueta anterior |
-| 7 | `-f version=v9.9.9` | Falla antes de tocar el servidor: no está en ECR |
-| 8 | `-f version=v1.5.1` | La corrección hacia adelante: verificada |
+| `acceso_directo` | El servidor acepta tu IP en el puerto 80 **sin pasar por el balanceador** | El usuario entra por el balanceador; la puerta lateral se salta su salud y sus reglas |
+| `permisos_amplios` | Agrega `AmazonSSMManagedInstanceCore` al rol de la máquina | Incluye `ssm:GetParameter` sobre `*`: la máquina puede leer **cualquier** parámetro de la cuenta |
 
-Lo que el paso 5 enseña: **una sonda de salud que solo pregunta "¿estás vivo?" deja pasar una versión que no hace su trabajo.** La comprobación debe responder una pregunta precisa con una operación real.
+Por defecto las dos valen `false`. Antes del primer despliegue:
 
-### Qué estrategia usa y cuáles no
+```bash
+curl http://<url>/salud            # 502 Bad Gateway: el balanceador funciona, detrás nadie responde
+```
 
-Usa **recrear con reversión automática**: para el contenedor viejo, arranca el nuevo, lo comprueba y revierte si falla. Hay unos segundos sin servicio y se revierte a lo último **verificado**, no a lo último desplegado.
+## 7. Publicar y desplegar
 
-| Estrategia | Cómo funciona | Cuándo conviene | Qué necesitaría aquí |
-|---|---|---|---|
-| Por tandas (rolling) | Reemplaza servidores de a uno | Varios servidores detrás de un balanceador | Más de un servidor y un balanceador |
-| Azul-verde | Levanta la nueva al lado, comprueba y cambia el tráfico de golpe | Volver atrás en segundos | Un proxy o balanceador que cambie de destino |
-| Canario | Manda un porcentaje pequeño a la nueva y observa | Mucho tráfico; fallas que solo aparecen con uso real | Balanceador con pesos y métricas (Encuentro 8) |
+```bash
+gh workflow run publicar.yml -f version=v1.5.1
+gh workflow run publicar.yml -f version=v1.6.0
+gh workflow run desplegar.yml -f version=v1.5.1
+```
 
-## 8. Lo que la reversión NO resuelve
+La salida de `desplegar` tiene un paso nuevo, **Preparar**: baja la imagen **y lee los secretos** antes de tocar lo que corre.
 
-- **Datos.** Revertir el contenedor no revierte los datos. Si `v1.5.0` hubiera cambiado el esquema de la base de datos, `v1.4.0` podría no leerlos. Antes de prometer una reversión completa, pregunta qué escribe la versión nueva.
-- **Configuración acoplada.** `contenedor.env` se envía en cada despliegue. Si cambias una variable para la versión nueva, la reversión arranca la vieja con la configuración nueva.
-- **Conectividad.** Si el servidor no responde por red, SSM o ECR, el flujo falla **antes** de comprobar la versión. Distingue "la versión falló" (pasos 2 y 3) de "no pude llegar" (encontrar servidor, SSM, bajar imagen): no cambies reglas de red por un problema de la aplicación.
+```
+── 1. Preparar …/reservas-canchas-e7:v1.5.1
+  ✔ imagen
+  ✔ secreto TOKEN_ADMIN ← /reservas-canchas-e7/demostracion/token-admin
+── 2. Arrancar v1.5.1 y comprobar
+  …
+RESULTADO desplegada v1.5.1 (verificada con una operación real)
+```
 
-## 9. Limpiar
+## 8. Los flujos necesarios
+
+Antes de cerrar nada, escribe qué comunicaciones **necesita** el servicio. Lo que no esté en la tabla debería estar denegado.
+
+| # | Origen → destino | Puerto | ¿Quién lo necesita? | Regla en `red.tf` |
+|---|---|---|---|---|
+| 1 | Tu IP → balanceador | TCP 80 | El usuario | `usuario_a_balanceador` |
+| 2 | Balanceador → servidor | TCP 80 | El usuario (y la salud del balanceador) | `balanceador_a_servidor` |
+| 3 | Servidor → ECR, SSM, Parameter Store | TCP 443 | La operación (desplegar, leer secretos) | `servidor_a_aws` |
+| 4 | Tu IP → servidor, directo | TCP 80 | **Nadie** | `acceso_directo` (sobra) |
+| 5 | Cualquiera → servidor por SSH | TCP 22 | **Nadie**: se administra por SSM | no existe |
+| 6 | Contenedor → reservas | ninguno | La app | volumen `/data`: no tiene red |
+| 7 | GitHub Actions → servidor | ninguno | El despliegue | SSM: el servidor pregunta, nadie entra |
+
+**Tres almacenamientos, tres exposiciones distintas.** Las reservas viven en un volumen sin red: solo el contenedor las lee. El token vive en Parameter Store: solo el rol de la máquina lo lee (paso 9). El estado de Terraform vive en S3: solo los administradores de la lista lo leen (Encuentro 6).
+
+Con `v1.5.1`, la red deja pasar y la app no pregunta quién eres:
+
+```bash
+curl -X DELETE http://<url>/reservas/2           # {"eliminada": 2} → cualquiera con acceso de red borra
+```
+
+## 9. Reducir lo expuesto: diseñado ≠ aplicado
+
+**Riesgo 1 (red).** El servidor acepta peticiones que no pasan por el balanceador. **Medida:** el servidor solo acepta el grupo de seguridad del balanceador.
+**Riesgo 2 (identidad).** La máquina puede leer cualquier secreto de la cuenta. **Medida:** solo `/<proyecto>/<entorno>/*`.
+
+Primero el **plan**, con las dos variables en su valor por defecto (`false`):
+
+```bash
+terraform -chdir=infra plan -var "acceso_cidr=$(curl -s https://checkip.amazonaws.com)/32"
+```
+
+```
+  # module.servicio.aws_iam_role_policy_attachment.permisos_amplios[0] will be destroyed
+  # module.servicio.aws_vpc_security_group_ingress_rule.acceso_directo[0] will be destroyed
+Plan: 0 to add, 0 to change, 2 to destroy.
+```
+
+**Prueba ahora, antes del `apply`:**
+
+```bash
+curl -m 5 http://<ip-del-servidor>/salud         # {"estado": "ok", …} → 200. ¡Sigue abierto!
+```
+
+Un plan es un control **diseñado**. Todavía no protege nada. Ahora sí:
+
+```bash
+terraform -chdir=infra apply -var "acceso_cidr=$(curl -s https://checkip.amazonaws.com)/32"
+```
+
+Y las dos pruebas, una **permitida** y una **denegada**:
+
+```bash
+curl -m 5 http://<url>/salud                     # permitida: 200 por el balanceador
+curl -m 5 http://<ip-del-servidor>/salud         # denegada: curl: (28) Connection timed out after 5005 milliseconds
+```
+
+Las dos pruebas juntas demuestran el control. Solo la denegada podría ser un servidor caído; solo la permitida no prueba que algo se cerró.
+
+### La red no reemplaza la autorización
+
+```bash
+gh workflow run desplegar.yml -f version=v1.6.0
+curl -X DELETE http://<url>/reservas/2           # 401 {"error": "borrar requiere el token de administración"}
+```
+
+La petición llegó por el camino **permitido**: la red la dejó pasar. La app la rechazó porque no sabe **quién** es. Un grupo de seguridad decide **desde dónde**; la app decide **quién**.
+
+## 10. Desde adentro del servidor, sin SSH
+
+```bash
+aws ssm start-session --target "$(terraform -chdir=infra output -raw id_instancia)"
+```
+
+Ya dentro (`sh-5.2$`):
+
+```bash
+export AWS_PAGER=""
+aws ssm get-parameter --region us-east-2 --with-decryption \
+  --name /reservas-canchas-e7/demostracion/token-admin --query Parameter.Name --output text
+# /reservas-canchas-e7/demostracion/token-admin            ← el suyo: permitido
+
+aws ssm get-parameter --region us-east-2 --with-decryption \
+  --name /reservas-canchas-e7/produccion/token-admin --query Parameter.Name --output text
+# AccessDeniedException … is not authorized to perform: ssm:GetParameter on resource: …/produccion/token-admin
+#   because no identity-based policy allows the ssm:GetParameter action      ← el ajeno: denegado
+
+curl -sS -m 5 http://checkip.amazonaws.com       # curl: (28) Connection timed out  ← solo sale por 443
+curl -sS -m 5 https://checkip.amazonaws.com      # tu IP de salida                  ← por 443 sí
+getent hosts no-existe.reservas.invalid; echo $? # 2: el nombre no existe (DNS)
+sudo ss -tlnp | grep -E ':80 |:22 '              # docker-proxy en 80; sshd en 22, pero ninguna regla lo deja entrar
+exit
+```
+
+Con `permisos_amplios=true` (antes del paso 9), la lectura de `produccion` **funciona**: así se ve el riesgo.
+
+`--query Parameter.Name` muestra el nombre y no el valor: la prueba es que se pudo leer y descifrar, sin poner el secreto en pantalla.
+
+## 11. Leer el síntoma antes de cambiar una regla
+
+| Lo que ves | Dónde se rompió | Qué NO hacer |
+|---|---|---|
+| `Could not resolve host` · `getent` sale con 2 | **DNS**: el nombre no existe o está mal escrito | Abrir puertos: el paquete nunca salió |
+| `Connection timed out` | **Red**: un grupo de seguridad descartó el paquete en silencio | Culpar a la app: nunca llegó |
+| `Connection refused` | Llegaste a la máquina, pero **nada escucha** en ese puerto | Abrir más reglas: la red ya dejó pasar |
+| `502 Bad Gateway` del balanceador | El balanceador funciona; **el destino no respondió** | Tocar el DNS o el balanceador |
+| `AccessDeniedException` | **IAM**: esa identidad no tiene permiso | Tocar la red: la petición sí llegó a AWS |
+| `401` de la app | **La app**: no sabe quién eres | Tocar la red o IAM |
+
+Pruébalo:
+
+```bash
+curl -sS -m 5 http://<url-con-una-letra-de-menos>/salud
+# curl: (6) Could not resolve host: reservas-canchas-e7-demostracio-….us-east-2.elb.amazonaws.com
+```
+
+Y un despliegue que pide un secreto ajeno: cambia `SECRETOS` en `contenedor.conf` a la ruta de `produccion` en una rama y lánzalo desde ella (`gh workflow run desplegar.yml --ref <rama> -f version=v1.6.0`):
+
+```
+── 1. Preparar …
+  ✔ imagen
+  ✘ secreto TOKEN_ADMIN ← /reservas-canchas-e7/produccion/token-admin
+  │ An error occurred (AccessDeniedException) when calling the GetParameter operation: …
+  NADA cambió: sigue v1.6.0
+RESULTADO no se desplegó v1.6.0: sin acceso a /reservas-canchas-e7/produccion/token-admin (falla de acceso, no de versión)
+```
+
+## 12. Limpiar
 
 ```bash
 terraform -chdir=infra destroy -var "acceso_cidr=$(curl -s https://checkip.amazonaws.com)/32"
 ```
 
-La base se queda (estado, imágenes, rol). Al final del curso, para borrarla también:
+`16 destroyed` en ~1 minuto. **El balanceador cobra por hora**: no lo dejes encendido. La base y los secretos se quedan (centavos al mes). Al final del curso:
 
 ```bash
+aws ssm delete-parameter --region us-east-2 --name /reservas-canchas-e7/demostracion/token-admin
+aws ssm delete-parameter --region us-east-2 --name /reservas-canchas-e7/produccion/token-admin
 terraform -chdir=base apply   -var permitir_borrar_estado=true -target=aws_s3_bucket.estado
 terraform -chdir=base destroy -var permitir_borrar_estado=true
 ```
 
-**Nunca borres `base/terraform.tfstate`** mientras exista la base: sin él, Terraform no recuerda lo que creó.
-
 ---
+
+## Balanceador de aplicación o de red
+
+Se elige por el **tipo de tráfico**, no por el nombre del producto:
+
+| | De aplicación (ALB) | De red (NLB) |
+|---|---|---|
+| Entiende | HTTP: rutas, cabeceras, códigos de respuesta | Conexiones TCP/UDP: no sabe qué hay adentro |
+| Salud | `GET /salud → 200` | "¿acepta la conexión?" (o HTTP si se lo pides) |
+| Sirve para | APIs y webs; repartir por ruta (`/api`, `/admin`) | Bases de datos, juegos, MQTT, protocolos que no son HTTP; IP fija |
+| Aquí | Lo usamos: reservas-canchas es HTTP | No: no hay tráfico que no sea HTTP |
+
+## Lo que NO se implementó, y qué problema atendería
+
+| Opción | Qué atiende | Qué NO reemplaza | ¿Hace falta aquí? |
+|---|---|---|---|
+| **WAF** delante del balanceador | Patrones de ataque conocidos en HTTP (inyección, bots, tasa de peticiones) | La autorización de la app: el 401 lo sigue decidiendo la app | No: el acceso ya está limitado a una IP |
+| **Acceso privado** (VPC endpoints, PrivateLink) | Llegar a ECR, SSM y Parameter Store **sin salir a internet** | Los permisos de IAM: el endpoint no decide quién lee | Sería la medida siguiente para el flujo 3 (cuesta por hora, por zona) |
+| **Subred privada + NAT** | Que el servidor no tenga IP pública | Los grupos de seguridad | El servidor tiene IP pública solo para salir; ninguna regla deja entrar |
+| **HTTPS** | Cifrar el tráfico usuario → balanceador | Nada de lo anterior | Necesita un dominio y un certificado |
 
 ## Llevarlo a tu proyecto
 
-1. En GitHub, **Use this template** → crea tu repositorio.
-2. Reemplaza `app/`, `tests/` y `Dockerfile` por tu aplicación. Debe correr en un contenedor y escuchar en un puerto.
-3. Ajusta `despliegue/`:
-   - `contenedor.conf`: puerto interno, carpeta de datos (o vacío) y ruta de salud.
-   - `contenedor.env`: las variables que necesita tu app. **Sin secretos.**
-   - `comprobacion.sh`: **la operación real** que demuestra que tu versión funciona. Sale con 0 solo si funcionó.
-4. Edita `base/terraform.tfvars` (paso 2) y sigue los pasos 1 a 7.
+1. **Use this template** y pon tu app en `app/`, `tests/`, `Dockerfile`.
+2. Escribe **tu tabla de flujos** (paso 8): ¿quién habla con quién, por qué puerto, y quién lo necesita?
+3. Elige **dos riesgos** y **una medida** por riesgo. Si la aplicas, haz la prueba permitida y la denegada. Si solo la diseñas, escribe la prueba que harías y di que está pendiente.
+4. Secretos: en Parameter Store bajo `/<proyecto>/<entorno>/`, declarados en `SECRETOS` de `contenedor.conf`.
 
-No necesitas tocar `desplegar.sh`, los flujos ni el módulo.
+Si tu proyecto corre en local con Docker Compose, el mismo razonamiento sirve: una red interna para la base de datos (sin `ports:`) y un puerto publicado solo para la app. Eso ayuda a pensar, pero **no demuestra** que se haya configurado una red privada en una nube.
 
-Para escribir `comprobacion.sh` con un agente, el agente `release-engineer` de [estudia-devops-tools](https://github.com/santiagohenao97/estudia-devops-tools) sigue los cinco pasos del encuentro: pide solo la comprobación, la lee contigo, la hace fallar a propósito, prueba una versión rota controlada y escribe qué no comprueba. Si aún no despliegas en una nube, lo practica en local con Docker.
+Para revisar tu topología con un agente, `network-reviewer` de [estudia-devops-tools](https://github.com/santiagohenao97/estudia-devops-tools) sigue el recorrido del encuentro: flujos, dos riesgos, una medida por riesgo y la prueba permitida/denegada, sin aceptar "abrir todo" como solución.
 
 ## Qué se verificó
 
-Probado de principio a fin el 27 de noviembre de 2026 en una cuenta real (`us-east-2`, red por defecto), con Terraform 1.17.2 y el proveedor `aws` 6.x:
+Probado el 1 de diciembre de 2026 en una cuenta real (`us-east-2`, red por defecto), con Terraform 1.17.2 y el proveedor `aws` 6.x:
 
-- `base`: 11 recursos en ~1 minuto. `infra` (apply): 6 recursos en ~30 s. `destroy`: ~45 s.
-- `publicar`: `v1.4.0`, `v1.5.0` y `v1.5.1` en ECR desde etiquetas de git, con pruebas unitarias antes de construir.
-- `desplegar`: los 8 pasos del ensayo, con los resultados de la tabla. La reserva de Camila sobrevivió a cuatro cambios de versión.
-- Simulador de IAM con la política real del bucket: el rol de GitHub recibe `explicitDeny` sobre el estado; el administrador, `allowed`.
-- Cada `apply` dejó una versión nueva de `infra/terraform.tfstate` en S3.
+- `infra` con las exposiciones: 18 recursos en ~3 minutos (balanceador ~2 min 44 s). `destroy`: 16 recursos en ~1 minuto.
+- Antes del primer despliegue: balanceador `502`; servidor directo `Connection refused` en 80 y `Operation timed out` en 22.
+- Docker se instala con la salida limitada a 443.
+- `v1.5.1` y `v1.6.0` desplegadas y verificadas leyendo el secreto de Parameter Store; con `v1.6.0`, borrar sin token → `401`.
+- Plan de reducción `0 to add, 0 to change, 2 to destroy`; entre el plan y el apply la puerta directa siguió respondiendo `200`; después, `Connection timed out`.
+- Dentro del servidor: el secreto propio se lee; el de `produccion` da `AccessDeniedException` con la política mínima y se lee con `permisos_amplios=true`.
+- Despliegue que pide un secreto ajeno: se detiene en Preparar y no cambia la versión activa.
+- La sesión de SSM funciona con la política mínima de `identidad.tf` (sin `AmazonSSMManagedInstanceCore`).
 
 ## Qué NO demuestra
 
-- Un solo servidor, sin balanceador, sin HTTPS y con unos segundos sin servicio en cada cambio.
-- La aprobación manual antes de desplegar (reglas de protección del entorno en GitHub): está el entorno, falta la regla.
-- Secretos: aquí no hay. Irían en SSM Parameter Store o Secrets Manager (Encuentro 7).
-- Terraform corriendo desde GitHub Actions: aquí solo lo corre una persona con acceso al estado.
+- HTTPS, WAF, acceso privado a AWS ni subred privada (tabla de arriba).
+- El acceso sigue limitado a **tu IP**: no es un servicio público. Uno público abriría el balanceador (nunca el servidor) a `0.0.0.0/0`, con HTTPS.
+- La salida por 443 va a **cualquier** destino, no solo a AWS: limitarla por destino necesita los endpoints privados.
+- El token llega al contenedor como variable de entorno: quien pueda correr `docker inspect` en el servidor lo ve. Tampoco se rota.
+- Un solo token para todos: no hay usuarios ni roles dentro de la app.

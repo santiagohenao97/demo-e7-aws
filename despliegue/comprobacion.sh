@@ -6,6 +6,7 @@
 # Responde a UNA pregunta: "¿esta versión hace su trabajo?". No a "¿el proceso está vivo?".
 #
 # Uso: comprobacion.sh URL      (el despliegue la llama con http://localhost)
+# Recibe los secretos de contenedor.conf como variables de entorno (aquí, TOKEN_ADMIN).
 set -u
 URL="${1:?Falta la URL}"
 ENTRADA='{"cancha": 3, "hora": "21:00", "nombre": "comprobacion-despliegue"}'
@@ -20,5 +21,7 @@ echo "  obtenido  $CODIGO  $(head -c 120 /tmp/comprobacion.out)"
 ID=$(sed -n 's/.*"id": *\([0-9]*\).*/\1/p' /tmp/comprobacion.out)
 curl -s "$URL/reservas" | grep -q '"nombre": "comprobacion-despliegue"' \
   || { echo "  la reserva no aparece en GET /reservas"; exit 1; }
-curl -s -X DELETE "$URL/reservas/$ID" >/dev/null
-echo "  la reserva se creó, se listó y se borró"
+CODIGO=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$URL/reservas/$ID" \
+  -H "Authorization: Bearer ${TOKEN_ADMIN:-}")
+[ "$CODIGO" = "200" ] || { echo "  borrar con el token dio $CODIGO, se esperaba 200"; exit 1; }
+echo "  la reserva se creó, se listó y se borró (con el token)"

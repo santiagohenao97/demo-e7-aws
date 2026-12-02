@@ -23,6 +23,8 @@ else falla "falta terraform"; fi
 command -v aws >/dev/null && ok "aws $(aws --version 2>&1 | cut -d' ' -f1 | cut -d/ -f2)" || { falla "falta la CLI de AWS"; exit 1; }
 if command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then ok "gh con sesión iniciada"
 else aviso "gh no está instalado o no tiene sesión: lo necesitas en el paso 4"; fi
+command -v session-manager-plugin >/dev/null && ok "session-manager-plugin (entrar al servidor sin SSH)" \
+  || aviso "falta session-manager-plugin: lo necesitas para entrar al servidor en el paso 10"
 
 echo "== Proyecto (base/terraform.tfvars)"
 ok "proyecto=$PROYECTO · región=$REGION · entorno=$ENTORNO"
@@ -58,6 +60,10 @@ if aws ecr describe-repositories --region "$REGION" --repository-names "$PROYECT
   ok "repositorio de imágenes: $(aws ecr list-images --region "$REGION" --repository-name "$PROYECTO" --query 'imageIds[].imageTag' --output text | tr '\t' ' ')"
 else aviso "aún no existe el repositorio de imágenes $PROYECTO (paso 2)"; fi
 [ -f infra/backend.hcl ] && ok "infra/backend.hcl generado" || aviso "falta infra/backend.hcl (paso 3)"
+SECRETO="/$PROYECTO/$ENTORNO/token-admin"
+if aws ssm describe-parameters --region "$REGION" --parameter-filters "Key=Name,Values=$SECRETO" --query 'Parameters[0].Type' --output text 2>/dev/null | grep -q SecureString; then
+  ok "secreto $SECRETO (SecureString; el valor no se muestra)"
+else aviso "aún no existe el secreto $SECRETO (paso 5)"; fi
 if command -v gh >/dev/null; then
   real=$(gh api "repos/$REPO/actions/oidc/customization/sub" --jq .sub_claim_prefix 2>/dev/null)
   if [ -z "$real" ]; then aviso "no pude consultar cómo se presenta $REPO ante AWS (¿existe el repo?)"
@@ -72,9 +78,12 @@ vpc=$(aws ec2 describe-vpcs --region "$REGION" --filters Name=is-default,Values=
 [[ "$vpc" == vpc-* ]] && ok "red por defecto $vpc" || falla "no hay red (VPC) por defecto en $REGION"
 sub=$(aws ec2 describe-subnets --region "$REGION" --filters Name=vpc-id,Values="$vpc" Name=availability-zone,Values="$ZONA" --query 'Subnets[0].SubnetId' --output text 2>&1)
 [[ "$sub" == subnet-* ]] && ok "subred en $ZONA" || falla "no hay subred por defecto en $ZONA"
+zonas=$(aws ec2 describe-subnets --region "$REGION" --filters Name=vpc-id,Values="$vpc" Name=default-for-az,Values=true --query 'length(Subnets)' --output text 2>&1)
+[ "${zonas:-0}" -ge 2 ] 2>/dev/null && ok "$zonas subredes por defecto (el balanceador pide al menos 2 zonas)" \
+  || falla "el balanceador necesita subredes por defecto en al menos 2 zonas (hay ${zonas:-0})"
 ofer=$(aws ec2 describe-instance-type-offerings --region "$REGION" --location-type availability-zone --filters Name=location,Values="$ZONA" Name=instance-type,Values="$TIPO" --query 'length(InstanceTypeOfferings)' --output text 2>&1)
 [ "$ofer" = "1" ] && ok "$TIPO disponible en $ZONA" || falla "$TIPO no existe en $ZONA: cambia 'zona' en el módulo"
-ami=$(aws ec2 describe-images --region "$REGION" --owners amazon --filters 'Name=name,Values=al2023-ami-2023.*-x86_64' --query 'sort_by(Images,&CreationDate)[-1].ImageId' --output text 2>&1)
+ami=$(aws ssm get-parameter --region "$REGION" --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text 2>&1)
 [[ "$ami" == ami-* ]] && ok "Amazon Linux 2023 $ami" || falla "no encontré la imagen de Amazon Linux 2023"
 
 echo "== Permisos (ensayo sin crear nada y simulador de IAM)"
@@ -84,15 +93,17 @@ if [[ "$vpc" == vpc-* && "$sub" == subnet-* && "$ami" == ami-* ]]; then
 fi
 fuente="$ARN"
 [[ "$ARN" == *":assumed-role/"* ]] && fuente=$(aws iam get-role --role-name "$(echo "$ARN" | cut -d/ -f2)" --query Role.Arn --output text 2>/dev/null || echo "")
-acciones="ec2:TerminateInstances ec2:CreateSecurityGroup ec2:DeleteSecurityGroup iam:CreateRole iam:PassRole iam:CreateInstanceProfile iam:PutRolePolicy s3:CreateBucket s3:PutBucketPolicy ecr:CreateRepository"
+acciones="ec2:TerminateInstances ec2:CreateSecurityGroup ec2:DeleteSecurityGroup iam:CreateRole iam:PassRole iam:CreateInstanceProfile iam:PutRolePolicy s3:CreateBucket s3:PutBucketPolicy ecr:CreateRepository elasticloadbalancing:CreateLoadBalancer elasticloadbalancing:CreateTargetGroup ssm:PutParameter ssm:StartSession"
 if [ -n "$fuente" ] && sim=$(aws iam simulate-principal-policy --policy-source-arn "$fuente" --action-names $acciones \
      --query 'EvaluationResults[?EvalDecision!=`allowed`].EvalActionName' --output text 2>/dev/null); then
-  [ -z "$sim" ] && ok "EC2, IAM, S3 y ECR" || falla "te faltan permisos: $sim"
+  [ -z "$sim" ] && ok "EC2, IAM, S3, ECR, balanceadores y Parameter Store" || falla "te faltan permisos: $sim"
 else aviso "no pude usar el simulador de IAM; si tu rol es de administrador no hay problema"; fi
 
 echo "== Lo que ya está encendido"
 vivas=$(aws ec2 describe-instances --region "$REGION" --filters "Name=tag:Proyecto,Values=$PROYECTO" Name=instance-state-name,Values=pending,running,stopped --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null)
-[ -n "$vivas" ] && aviso "servidor encendido: $vivas (cobra por hora; destrúyelo al terminar, paso 9)" || ok "ningún servidor del proyecto encendido"
+[ -n "$vivas" ] && aviso "servidor encendido: $vivas (cobra por hora; destrúyelo al terminar, paso 12)" || ok "ningún servidor del proyecto encendido"
+albs=$(aws elbv2 describe-load-balancers --region "$REGION" --query "LoadBalancers[?starts_with(LoadBalancerName, '${PROYECTO:0:20}')].LoadBalancerName" --output text 2>/dev/null)
+[ -n "$albs" ] && aviso "balanceador encendido: $albs (cobra por hora; destrúyelo al terminar, paso 12)" || ok "ningún balanceador del proyecto encendido"
 
 echo
 if [ "$fallos" -eq 0 ]; then echo "${V}Listo: cuenta $CUENTA, región $REGION.${N}"
